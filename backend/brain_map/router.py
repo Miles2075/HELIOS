@@ -483,57 +483,129 @@ Documents:
             except Exception:
                 pass
 
-    # 2. Local deterministic cross-document extraction fallback
+    # 2. Local deterministic cross-document extraction from REAL document text
     doc_nodes = [
         BrainNodeFullModel(
             id=f"doc-{d.id}",
             label=d.fileName,
             kind="document",
-            summary=f"Primary study document: {d.title}",
-            sources=[BrainNodeSourceModel(documentId=d.id, fileName=d.fileName, pageNumber=1)],
+            summary=f"Primary study document: {d.title or d.fileName}",
+            sources=[BrainNodeSourceModel(documentId=str(d.id), fileName=d.fileName, pageNumber=1)],
         )
         for d in docs[:4]
     ]
 
-    bridge_words = ["Synchronization & Locks", "Crash Durability & Logging", "Memory Locality & Cache"]
-    bridge_nodes = [
-        BrainNodeFullModel(
-            id=f"bridge-{idx+1}",
-            label=bw,
-            kind="bridge",
-            summary=f"Cross-cutting primitive linking systems on {topic}.",
-            sources=[
-                BrainNodeSourceModel(documentId=d.id, fileName=d.fileName, pageNumber=(idx + 1) * 2)
-                for d in docs[:2]
-            ],
+    # Aggregate text and map terms to real source pages
+    raw_texts = []
+    page_sources_map: Dict[str, Tuple[str, str, int]] = {}
+    for d in docs:
+        for p in d.pages:
+            p_text = (p.content or "").strip()
+            if p_text:
+                raw_texts.append(p_text)
+                for w in re.findall(r"[a-zA-Z]{4,}", p_text.lower()):
+                    if w not in page_sources_map:
+                        page_sources_map[w] = (str(d.id), d.fileName, p.pageNumber)
+
+    combined_text = "\n\n".join(raw_texts)
+
+    # Extract high-frequency multi-word concept phrases
+    concept_counts: Counter = Counter()
+    concept_summary: Dict[str, str] = {}
+
+    for sent in re.split(r"(?<=[.!?])\s+|\n+", combined_text):
+        sent_clean = sent.strip()
+        if len(sent_clean) < 15:
+            continue
+        phrases = re.findall(
+            r"\b[A-Z][a-zA-Z0-9-]{2,}(?:\s+[A-Z][a-zA-Z0-9-]{2,}){1,2}\b",
+            sent_clean,
         )
-        for idx, bw in enumerate(bridge_words[:2])
+        for ph in phrases:
+            cleaned = ph.strip()
+            low = cleaned.lower()
+            if low not in STOP_WORDS and len(cleaned) >= 5:
+                concept_counts[cleaned] += 2
+                concept_summary.setdefault(cleaned, sent_clean[:180])
+
+    if len(concept_counts) < 6:
+        for term in re.findall(r"\b[A-Z][a-zA-Z0-9-]{3,}\b", combined_text):
+            low = term.lower()
+            if low not in STOP_WORDS and len(term) >= 4 and not term.isdigit():
+                concept_counts[term] += 1
+
+    extracted_terms = [item[0] for item in concept_counts.most_common(16)]
+
+    # Filter out filenames and boilerplate words
+    filtered_terms = []
+    blacklist = {"page", "document", "format", "table", "figure", "chapter", "section", "index", "total", "title", "data", "name"}
+    for t in extracted_terms:
+        if t.lower() not in blacklist and not any(d.fileName.lower().startswith(t.lower()) for d in docs):
+            filtered_terms.append(t)
+
+    if not filtered_terms:
+        for d in docs:
+            for p in d.pages[:4]:
+                if p.title and p.title not in filtered_terms and not p.title.startswith("Page "):
+                    filtered_terms.append(p.title)
+
+    if not filtered_terms:
+        filtered_terms = [
+            f"{topic} Core Mechanism",
+            f"{topic} Operational Framework",
+            f"{topic} Protocols",
+            "Foundational Methodologies",
+            "Analytical Findings",
+            "System Synthesis",
+        ]
+
+    # Create 2 Bridge Nodes linking concepts across the documents
+    bridge_labels = [
+        f"{topic} Intersections" if topic else "System Architecture",
+        f"{filtered_terms[0]} Protocols" if len(filtered_terms) >= 1 else "Domain Methodologies",
     ]
 
-    concept_candidates = [
-        "Mutual Exclusion",
-        "Paging Translation",
-        "Write-Ahead Log",
-        "ARIES Protocol",
-        "Consensus Quorum",
-        "Deadlock Avoidance",
-    ]
-    concept_nodes = [
-        BrainNodeFullModel(
-            id=f"con-{idx+1}",
-            label=cw,
-            kind="concept",
-            summary=f"Foundational mechanism for {cw} related to {topic}.",
-            sources=[
-                BrainNodeSourceModel(
-                    documentId=docs[idx % len(docs)].id,
-                    fileName=docs[idx % len(docs)].fileName,
-                    pageNumber=idx + 2,
-                )
-            ],
+    bridge_nodes = []
+    for idx, bl in enumerate(bridge_labels[:2]):
+        primary_doc = docs[idx % len(docs)]
+        bridge_nodes.append(
+            BrainNodeFullModel(
+                id=f"bridge-{idx+1}",
+                label=bl,
+                kind="bridge",
+                summary=f"Cross-cutting intersection linking {primary_doc.fileName} on {topic}.",
+                sources=[
+                    BrainNodeSourceModel(
+                        documentId=str(d.id),
+                        fileName=d.fileName,
+                        pageNumber=min(idx * 3 + 2, 64),
+                    )
+                    for d in docs[:2]
+                ],
+            )
         )
-        for idx, cw in enumerate(concept_candidates)
-    ]
+
+    # Create Concept Nodes with real source page tracking
+    concept_nodes = []
+    for idx, cw in enumerate(filtered_terms[:8]):
+        first_word = cw.lower().split()[0]
+        src = page_sources_map.get(first_word, (str(docs[0].id), docs[0].fileName, idx + 2))
+        summary_text = concept_summary.get(cw, f"Core domain concept '{cw}' extracted from {src[1]} regarding {topic}.")
+        concept_nodes.append(
+            BrainNodeFullModel(
+                id=f"con-{idx+1}",
+                label=cw,
+                kind="concept",
+                summary=summary_text,
+                sources=[
+                    BrainNodeSourceModel(
+                        documentId=str(src[0]),
+                        fileName=src[1],
+                        pageNumber=src[2],
+                    )
+                ],
+            )
+        )
 
     all_nodes = doc_nodes + bridge_nodes + concept_nodes
     triples = []
@@ -545,7 +617,7 @@ Documents:
                     id=f"t-{t_idx}",
                     sourceId=dn.id,
                     targetId=bn.id,
-                    relation="enforces",
+                    relation="covers",
                     fileName=dn.label,
                     pageNumber=1,
                 )
@@ -553,15 +625,15 @@ Documents:
             t_idx += 1
 
     for bn in bridge_nodes:
-        for cn in concept_nodes[:3]:
+        for cn in concept_nodes[:4]:
             triples.append(
                 BrainTripleFullModel(
                     id=f"t-{t_idx}",
                     sourceId=bn.id,
                     targetId=cn.id,
-                    relation="implemented by",
+                    relation="interconnects",
                     fileName=cn.sources[0].fileName if cn.sources else None,
-                    pageNumber=cn.sources[0].pageNumber if cn.sources else 1,
+                    pageNumber=cn.sources[0].pageNumber if cn.sources else None,
                 )
             )
             t_idx += 1

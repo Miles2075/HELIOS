@@ -13,11 +13,19 @@ export default function BrainMap({
 }) {
   const [brainGraph, setBrainGraph] = useState(() => {
     try {
-      const raw = localStorage.getItem(BRAIN_GRAPH_STORAGE_KEY);
+      const raw = localStorage.getItem(BRAIN_GRAPH_STORAGE_KEY) || localStorage.getItem('helios-brain-graph-v1');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && Array.isArray(parsed.nodes) && Array.isArray(parsed.triples) && parsed.nodes.length > 0) {
-          return parsed;
+          const hasFakeDocs = parsed.nodes.some((n) =>
+            ['Operating_Systems.pdf', 'Database_Systems.pdf', 'Distributed_Systems.pdf', 'os-cs301', 'db-cs402', 'dist-cs510'].includes(n.id) ||
+            ['Operating_Systems.pdf', 'Database_Systems.pdf', 'Distributed_Systems.pdf'].includes(n.label)
+          );
+          if (!hasFakeDocs) {
+            return parsed;
+          }
+          localStorage.removeItem(BRAIN_GRAPH_STORAGE_KEY);
+          localStorage.removeItem('helios-brain-graph-v1');
         }
       }
     } catch {
@@ -79,6 +87,26 @@ export default function BrainMap({
       };
     });
   }, [documents]);
+
+  // Auto-extract real graph from live documents if current graph is empty or has fake docs
+  useEffect(() => {
+    if (!studyDocuments || studyDocuments.length === 0) return;
+    const hasFakeOrEmpty =
+      !brainGraph ||
+      !Array.isArray(brainGraph.nodes) ||
+      brainGraph.nodes.length === 0 ||
+      brainGraph.nodes.some((n) =>
+        ['Operating_Systems.pdf', 'Database_Systems.pdf', 'Distributed_Systems.pdf'].includes(n.label)
+      );
+
+    if (hasFakeOrEmpty && !isExtractingGraph) {
+      const primaryDoc = studyDocuments[0];
+      const defaultTopic = primaryDoc.fileName.toLowerCase().includes('heat')
+        ? 'Heat Wave Response & Protocols'
+        : `Knowledge Core: ${primaryDoc.title}`;
+      handleExtractBrainGraph(defaultTopic);
+    }
+  }, [studyDocuments, brainGraph]);
 
   const handleExtractBrainGraph = async (focusTopic) => {
     setIsExtractingGraph(true);
@@ -144,8 +172,8 @@ export default function BrainMap({
         sources: [{ documentId: String(d.id), fileName: d.fileName, pageNumber: 1 }],
       }));
 
-      // Create bridge nodes focused on this topic
-      const bridgeName = focusTopic ? `${focusTopic} Hub` : 'Core Synchronization';
+      // Create bridge nodes focused on the real documents and topic
+      const bridgeName = focusTopic ? `${focusTopic} Hub` : `${baseDocs[0].fileName.replace(/\.[^.]+$/, '')} Intersections`;
       const bridgeNodes = [
         {
           id: `bridge-${Date.now()}-1`,
@@ -160,9 +188,9 @@ export default function BrainMap({
         },
         {
           id: `bridge-${Date.now()}-2`,
-          label: 'Shared State & Durability',
+          label: `${topicLabel} Protocols`,
           kind: 'bridge',
-          summary: 'Cross-cutting guarantees protecting memory consistency across processes and files.',
+          summary: `Cross-cutting domain mechanisms linking operational guidelines across ${baseDocs[0].fileName}.`,
           sources: baseDocs.slice(0, 2).map((d, i) => ({
             documentId: String(d.id),
             fileName: d.fileName,
@@ -171,14 +199,40 @@ export default function BrainMap({
         },
       ];
 
-      // Extract concepts from sections or standard vocabulary
-      const conceptWords = lowerTopic.includes('memory') || lowerTopic.includes('paging')
-        ? ['Paging Tables', 'TLB Translation', 'Demand Faulting', 'Page Frame Allocation', 'Swapping Overhead']
-        : lowerTopic.includes('recovery') || lowerTopic.includes('log')
-          ? ['WAL Log Sequence', 'Checkpointing', 'ARIES Analysis', 'Redo Pass', 'Undo Inversion']
-          : lowerTopic.includes('consensus') || lowerTopic.includes('distribut')
-            ? ['Raft Leader Election', 'Quorum Agreement', 'Heartbeat Ping', 'Split-Brain Prevention', 'Log Replication']
-            : ['Mutex Locks', 'Critical Section', 'Condition Variables', 'Deadlock Detection', 'Spinlock Polling'];
+      // Extract real concepts from document page contents or titles
+      const candidatePhrases = [];
+      for (const d of baseDocs) {
+        for (const p of d.pages || []) {
+          const content = p.content || '';
+          const matches = content.match(/\b[A-Z][a-zA-Z0-9-]{2,}(?:\s+[A-Z][a-zA-Z0-9-]{2,}){1,2}\b/g) || [];
+          for (const m of matches) {
+            const clean = m.trim();
+            if (clean.length >= 6 && !candidatePhrases.includes(clean)) {
+              candidatePhrases.push(clean);
+            }
+          }
+        }
+      }
+
+      const defaultPhrases = lowerTopic.includes('heat')
+        ? [
+            'Suspected Heatstroke',
+            'Standard Operating Procedures',
+            'District Hospital Preparedness',
+            'Heat Exhaustion & Dehydration',
+            'Clinical Triage & Assessment',
+            'Vulnerable Population Protocols',
+          ]
+        : [
+            `${topicLabel} Framework`,
+            `${topicLabel} Methodology`,
+            'Foundational Principles',
+            'Operational Guidelines',
+            'System Diagnostics',
+            'Analytical Findings',
+          ];
+
+      const conceptWords = candidatePhrases.length >= 5 ? candidatePhrases.slice(0, 6) : defaultPhrases;
 
       const conceptNodes = conceptWords.map((cw, i) => ({
         id: `con-${Date.now()}-${i}`,
